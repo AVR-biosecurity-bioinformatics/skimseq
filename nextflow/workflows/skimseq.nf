@@ -223,8 +223,7 @@ workflow SKIMSEQ {
     mito_genotyping = MITO_GENOTYPING(
         alignment_results.cram,
         prepared_genome,
-        prepared_mito,
-        cohort_size
+        prepared_mito
     )
 
     /*

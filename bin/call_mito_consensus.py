@@ -2,343 +2,304 @@
 
 import argparse
 import csv
-from collections import Counter, defaultdict
+import statistics
+from collections import Counter
 
 from pyfaidx import Fasta
 
-BASES = ("A", "C", "G", "T")
+
+BASES = "ACGT"
 
 IUPAC = {
-    frozenset(("A", "G")): "R",
-    frozenset(("C", "T")): "Y",
-    frozenset(("G", "C")): "S",
-    frozenset(("A", "T")): "W",
-    frozenset(("G", "T")): "K",
-    frozenset(("A", "C")): "M",
-    frozenset(("A", "C", "G")): "V",
-    frozenset(("A", "C", "T")): "H",
-    frozenset(("A", "G", "T")): "D",
-    frozenset(("C", "G", "T")): "B",
-    frozenset(("A", "C", "G", "T")): "N",
+    frozenset("AG"): "R",
+    frozenset("CT"): "Y",
+    frozenset("GC"): "S",
+    frozenset("AT"): "W",
+    frozenset("GT"): "K",
+    frozenset("AC"): "M",
 }
 
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description=(
-            "Call mitochondrial consensus from direct bcftools mpileup "
-            "FORMAT/AD all-sites output."
-        )
+        description="Call mitochondrial consensus from samtools mpileup."
     )
 
-    p.add_argument("--samples", required=True)
+    p.add_argument("--sample", required=True)
+
+    p.add_argument("--original-pileup", required=True)
+    p.add_argument("--shifted-pileup", required=True)
+
     p.add_argument("--reference", required=True)
-    p.add_argument("--original-counts", required=True)
-    p.add_argument("--shifted-counts", required=True)
+    p.add_argument("--shifted-reference", required=True)
 
     p.add_argument("--shift-bases", type=int, required=True)
     p.add_argument("--breakpoint-window", type=int, default=500)
 
-    p.add_argument("--min-depth", type=int, default=10)
+    p.add_argument("--min-depth", type=int, default=20)
     p.add_argument("--major-af", type=float, default=0.80)
     p.add_argument("--mixed-min-af", type=float, default=0.20)
-    p.add_argument("--min-minor-depth", type=int, default=3)
-    p.add_argument(
-        "--max-non-snv-af",
-        type=float,
-        default=0.20,
-        help=(
-            "Maximum allowed fraction of non-SNV evidence. Sites with "
-            "non_snv_count / total_depth above this threshold are masked as N."
-        ),
-    )
+    p.add_argument("--min-minor-depth", type=int, default=5)
+    p.add_argument("--max-del-af", type=float, default=0.20)
 
     p.add_argument(
         "--het-mode",
         choices=("N", "iupac"),
         default="N",
-        help="How to handle mixed SNV sites below --major-af.",
     )
 
     p.add_argument("--out-fasta", required=True)
-    p.add_argument("--out-calls", required=True)
     p.add_argument("--out-qc", required=True)
 
     return p.parse_args()
 
 
 def read_reference(path):
-    fa = Fasta(path, as_raw=True, sequence_always_upper=True)
-    contigs = list(fa.keys())
+    """Read a single-record mitochondrial FASTA."""
 
-    if len(contigs) != 1:
-        raise ValueError(
-            f"Expected one mitochondrial FASTA record, found {len(contigs)}: {contigs}"
-        )
-
-    contig = contigs[0]
-    seq = str(fa[contig]).upper()
-
-    return contig, seq
-
-
-def read_samples(path):
-    with open(path, newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-
-        required = {"input_index", "sample_id"}
-        missing = required - set(reader.fieldnames or [])
-
-        if missing:
-            raise ValueError(
-                f"{path} is missing required columns: {', '.join(sorted(missing))}"
-            )
-
-        rows = sorted(reader, key=lambda r: int(r["input_index"]))
-
-    if not rows:
-        raise ValueError(f"No samples found in {path}")
-
-    sample_ids = [row["sample_id"] for row in rows]
-
-    duplicates = sorted(
-        sample_id
-        for sample_id, count in Counter(sample_ids).items()
-        if count > 1
+    fa = Fasta(
+        path,
+        as_raw=True,
+        sequence_always_upper=True,
     )
 
-    if duplicates:
+    try:
+        contigs = list(fa.keys())
+
+        if len(contigs) != 1:
+            raise ValueError(
+                f"Expected one FASTA record in {path}, "
+                f"found {len(contigs)}: {contigs}"
+            )
+
+        contig = contigs[0]
+        sequence = str(fa[contig]).upper()
+
+    finally:
+        fa.close()
+
+    if not sequence:
+        raise ValueError(f"Empty mitochondrial reference: {path}")
+
+    return contig, sequence
+
+
+def get_rotation(reference, shifted_reference, shift_bases):
+    """
+    Determine the zero-based circular rotation.
+
+    The shifted reference must be an exact circular rotation
+    of the original reference.
+
+    --shift-bases is interpreted using seqkit restart semantics:
+    the 1-based position becoming the first shifted base.
+    """
+
+    length = len(reference)
+
+    if len(shifted_reference) != length:
         raise ValueError(
-            f"Duplicate sample IDs found in {path}: "
-            f"{', '.join(duplicates)}"
+            "Original and shifted references have different lengths"
         )
 
-    return sample_ids
-
-
-def split_counts(value):
-    if value in {"", "."}:
-        return []
-
-    return [0 if x in {"", "."} else int(x) for x in value.split(",")]
-
-
-def parse_bcftools_alleles(ref, alt):
-    """
-    Return alleles in the same order as bcftools FORMAT/AD:
-
-        REF, ALT1, ALT2, ...
-
-    The symbolic <*> allele is retained here so that allele indices remain
-    aligned with the AD vector. It is removed later when parsing each sample.
-    """
-
-    ref = ref.upper()
-
-    if alt in {"", "."}:
-        return [ref]
-
-    return [
-        ref,
-        *[
-            allele.upper()
-            for allele in alt.split(",")
-            if allele
-        ],
-    ]
-
-
-def parse_sample_field(value, bcftools_alleles):
-    """
-    Parse one direct bcftools mpileup FORMAT/AD sample field.
-
-    Examples:
-        460,0
-        481,0,2,0
-        .
-
-    FORMAT/AD is ordered as:
-        REF, ALT1, ALT2, ...
-
-    Single-nucleotide A/C/G/T alleles contribute to SNV counts.
-    Other real alleles contribute to non-SNV evidence.
-
-    The symbolic <*> allele represents spanning-deletion evidence. It is
-    excluded from the reported allele list but included in non_snv_count.
-
-    The reported gt is a minipileup-compatible allele-index label, not a
-    biological diploid genotype.
-    """
-
-    raw_counts = split_counts(value)
-
-    if raw_counts and len(raw_counts) != len(bcftools_alleles):
+    if not 1 <= shift_bases <= length:
         raise ValueError(
-            "FORMAT/AD length does not match REF/ALT allele count: "
-            f"alleles={bcftools_alleles}, AD={raw_counts}"
+            f"--shift-bases must be between 1 and {length}"
         )
 
-    if not raw_counts:
-        raw_counts = [0] * len(bcftools_alleles)
+    # seqkit restart -i N starts at original position N.
+    shift = shift_bases - 1
 
-    counts = {base: 0 for base in BASES}
-    alleles = []
-    allele_counts = []
-    non_snv_count = 0
-    highest_supported = 0
+    expected = reference[shift:] + reference[:shift]
 
-    for allele, allele_count in zip(bcftools_alleles, raw_counts):
-        allele = allele.upper()
+    if shifted_reference != expected:
+        # Diagnose whether a different rotation was used.
+        detected = (reference + reference).find(shifted_reference)
 
-        # <*> represents reads spanning a deletion. Include this in non-SNV
-        # evidence, but exclude it from the reported allele vectors.
-        if allele == "<*>":
-            non_snv_count += allele_count
+        if 0 <= detected < length:
+            raise ValueError(
+                f"Shifted reference starts at original position "
+                f"{detected + 1}, but --shift-bases is "
+                f"{shift_bases}"
+            )
+
+        raise ValueError(
+            "Shifted reference is not a circular rotation "
+            "of the original reference"
+        )
+
+    return shift
+
+
+def shifted_to_original_pos(pos, shift, length):
+    """Convert shifted 1-based coordinates to original coordinates."""
+
+    return ((pos + shift - 1) % length) + 1
+
+
+def is_breakpoint_pos(pos, length, window):
+    return window > 0 and (
+        pos <= window or pos > length - window
+    )
+
+
+def parse_pileup_bases(bases, ref):
+    """
+    Parse the samtools mpileup read-bases column.
+
+    Count:
+        A/C/G/T: aligned nucleotide observations
+        deletions: reads spanning a reference deletion
+
+    Indel annotations are skipped because their sequences
+    are not nucleotide observations at the current position.
+
+    Reference skips and ambiguous nucleotides are excluded.
+    """
+
+    counts = dict.fromkeys(BASES, 0)
+    deletions = 0
+
+    i = 0
+
+    while i < len(bases):
+        char = bases[i]
+
+        # Read start and following mapping-quality character.
+        if char == "^":
+            if i + 1 >= len(bases):
+                raise ValueError("Truncated read-start marker")
+
+            i += 2
             continue
 
-        output_index = len(alleles)
+        # Read end.
+        if char == "$":
+            i += 1
+            continue
 
-        alleles.append(allele)
-        allele_counts.append(allele_count)
+        # Insertion or deletion annotation.
+        if char in "+-":
+            i += 1
+            start = i
 
-        if allele in counts:
-            counts[allele] += allele_count
-        elif allele not in {"", "."}:
-            non_snv_count += allele_count
+            while i < len(bases) and bases[i].isdigit():
+                i += 1
 
-        if output_index > 0 and allele_count >= 1:
-            highest_supported = output_index
+            if start == i:
+                raise ValueError("Invalid indel annotation")
 
-    snv_depth = sum(counts.values())
-    total_depth = snv_depth + non_snv_count
+            length = int(bases[start:i])
 
-    return {
-        "gt": f"0/{highest_supported}",
-        "alleles": alleles,
-        "allele_counts": allele_counts,
-        "counts": counts,
-        "snv_depth": snv_depth,
-        "total_depth": total_depth,
-        "non_snv_count": non_snv_count,
-        "non_snv_af": (
-            non_snv_count / total_depth
-            if total_depth
-            else 0.0
-        ),
-    }
+            if i + length > len(bases):
+                raise ValueError("Truncated indel sequence")
+
+            i += length
+            continue
+
+        # Reference match.
+        if char in ".,":
+            if ref in counts:
+                counts[ref] += 1
+
+        # Nucleotide mismatch.
+        elif char.upper() in counts:
+            counts[char.upper()] += 1
+
+        # Read spans a deletion.
+        elif char in "*#":
+            deletions += 1
+
+        # Reference skip or ambiguous nucleotide.
+        elif char in "<>Nn":
+            pass
+
+        else:
+            raise ValueError(
+                f"Unexpected pileup character: {char!r}"
+            )
+
+        i += 1
+
+    return counts, deletions
 
 
-def read_bcftools_counts(path, samples):
+def iter_mpileup(path, contig, reference):
     """
-    Read direct bcftools mpileup FORMAT/AD output:
+    Stream position-sorted samtools mpileup output.
 
-        chrom pos ref alt sample1_AD sample2_AD ...
+    Expected columns:
+        chrom, pos, ref, depth, bases, qualities
 
-    Example:
-
-        chrM  9  G  C,T,<*>  481,0,2,0  492,0,1,0
-
-    No header is expected.
+    Missing positions are handled by the consensus loop.
     """
 
-    expected_cols = 4 + len(samples)
-    data = defaultdict(lambda: defaultdict(dict))
+    previous_pos = 0
+    length = len(reference)
 
     with open(path) as handle:
-        for line_number, line in enumerate(handle, start=1):
-            line = line.rstrip("\n")
-
-            if not line:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
                 continue
 
-            fields = line.split("\t")
+            fields = line.rstrip("\r\n").split("\t")
 
-            if len(fields) != expected_cols:
+            if len(fields) != 6:
                 raise ValueError(
-                    f"{path}:{line_number} has {len(fields)} columns, "
-                    f"expected {expected_cols}. Check that the sample manifest "
-                    f"matches the BAM order passed to bcftools mpileup."
+                    f"{path}:{line_number}: expected 6 columns, "
+                    f"found {len(fields)}"
                 )
 
             chrom = fields[0]
             pos = int(fields[1])
             ref = fields[2].upper()
-            alt = fields[3]
+            depth = int(fields[3])
 
-            bcftools_alleles = parse_bcftools_alleles(
-                ref=ref,
-                alt=alt,
-            )
-
-            reported_ref = ref if ref in BASES else "N"
-
-            for sample_id, sample_value in zip(samples, fields[4:]):
-                parsed = parse_sample_field(
-                    value=sample_value,
-                    bcftools_alleles=bcftools_alleles,
+            if chrom != contig:
+                raise ValueError(
+                    f"{path}:{line_number}: unexpected contig "
+                    f"{chrom!r}, expected {contig!r}"
                 )
 
-                data[sample_id][chrom][pos] = {
-                    "chrom": chrom,
-                    "pos": pos,
-                    "ref": reported_ref,
-                    **parsed,
-                }
+            if not 1 <= pos <= length:
+                raise ValueError(
+                    f"{path}:{line_number}: position {pos} "
+                    f"outside reference length {length}"
+                )
 
-    return data
+            if pos <= previous_pos:
+                raise ValueError(
+                    f"{path}:{line_number}: unsorted or "
+                    f"duplicate position {pos}"
+                )
 
+            if depth < 0:
+                raise ValueError(
+                    f"{path}:{line_number}: negative depth"
+                )
 
-def shifted_to_original_pos(shifted_pos, shift_bases, mito_length):
-    return ((shifted_pos + shift_bases - 1) % mito_length) + 1
+            if ref != reference[pos - 1]:
+                raise ValueError(
+                    f"{path}:{line_number}: reference mismatch "
+                    f"at position {pos}: "
+                    f"pileup={ref}, FASTA={reference[pos - 1]}"
+                )
 
+            previous_pos = pos
 
-def remap_shifted_data(shifted_data, original_contig, mito_length, shift_bases):
-    remapped = defaultdict(lambda: defaultdict(dict))
-
-    for sample_id, by_contig in shifted_data.items():
-        if len(by_contig) != 1:
-            raise ValueError(
-                f"Expected one shifted mitochondrial contig for {sample_id}, "
-                f"found {len(by_contig)}"
+            counts, deletions = parse_pileup_bases(
+                fields[4],
+                ref,
             )
 
-        shifted_contig = next(iter(by_contig))
-
-        for shifted_pos, obs in by_contig[shifted_contig].items():
-            original_pos = shifted_to_original_pos(
-                shifted_pos=shifted_pos,
-                shift_bases=shift_bases,
-                mito_length=mito_length,
-            )
-
-            new_obs = dict(obs)
-            new_obs["chrom"] = original_contig
-            new_obs["pos"] = original_pos
-            new_obs["shifted_chrom"] = shifted_contig
-            new_obs["shifted_pos"] = shifted_pos
-
-            remapped[sample_id][original_contig][original_pos] = new_obs
-
-    return remapped
+            yield pos, counts, deletions
 
 
-def is_breakpoint_pos(pos, mito_length, window):
-    return window > 0 and (pos <= window or pos > mito_length - window)
+def call_consensus(counts, deletions, args):
+    """Call a nucleotide or ambiguity code using read counts."""
 
-
-def call_major_allele(
-    counts,
-    non_snv_count,
-    min_depth,
-    major_af,
-    mixed_min_af,
-    min_minor_depth,
-    max_non_snv_af,
-    het_mode,
-):
     snv_depth = sum(counts.values())
-    total_depth = snv_depth + non_snv_count
-    non_snv_af = non_snv_count / total_depth if total_depth else 0.0
+    total_depth = snv_depth + deletions
 
     ranked = sorted(
         counts.items(),
@@ -348,31 +309,43 @@ def call_major_allele(
     major_base, major_count = ranked[0]
     second_base, second_count = ranked[1]
 
-    major_fraction = major_count / snv_depth if snv_depth else 0.0
-    second_fraction = second_count / snv_depth if snv_depth else 0.0
+    major_af = (
+        major_count / snv_depth
+        if snv_depth else 0.0
+    )
 
-    if total_depth < min_depth:
+    second_af = (
+        second_count / snv_depth
+        if snv_depth else 0.0
+    )
+
+    del_af = (
+        deletions / total_depth
+        if total_depth else 0.0
+    )
+
+    mixed = (
+        second_count >= args.min_minor_depth
+        and second_af >= args.mixed_min_af
+    )
+
+    if snv_depth < args.min_depth:
         call = "N"
         filt = "LOW_DEPTH"
 
-    elif non_snv_af > max_non_snv_af:
+    elif del_af > args.max_del_af:
         call = "N"
-        filt = "NON_SNV_EVIDENCE"
+        filt = "DELETION_EVIDENCE"
 
-    elif snv_depth == 0 or major_count == 0:
-        call = "N"
-        filt = "NO_BASE_SUPPORT"
-
-    elif major_fraction >= major_af:
+    elif major_af >= args.major_af:
         call = major_base
         filt = "PASS"
 
-    elif (
-        het_mode == "iupac"
-        and second_count >= min_minor_depth
-        and second_fraction >= mixed_min_af
-    ):
-        call = IUPAC.get(frozenset((major_base, second_base)), "N")
+    elif args.het_mode == "iupac" and mixed:
+        call = IUPAC.get(
+            frozenset((major_base, second_base)),
+            "N",
+        )
         filt = "MIXED_IUPAC"
 
     else:
@@ -382,280 +355,244 @@ def call_major_allele(
     return {
         "call": call,
         "filter": filt,
-        "total_depth": total_depth,
         "snv_depth": snv_depth,
-        "non_snv_count": non_snv_count,
-        "non_snv_af": non_snv_af,
-        "a_count": counts["A"],
-        "c_count": counts["C"],
-        "g_count": counts["G"],
-        "t_count": counts["T"],
-        "major_base": major_base,
-        "major_count": major_count,
-        "major_af": major_fraction,
-        "second_base": second_base,
-        "second_count": second_count,
-        "second_af": second_fraction,
+        "total_depth": total_depth,
+        "del_af": del_af,
+        "mixed": mixed,
     }
 
 
-def wrap_fasta(seq, width=80):
-    return "\n".join(seq[i:i + width] for i in range(0, len(seq), width))
+def wrap_fasta(sequence, width=80):
+    return "\n".join(
+        sequence[i:i + width]
+        for i in range(0, len(sequence), width)
+    )
 
 
-def empty_observation(contig, pos, ref_base):
-    if ref_base not in BASES:
-        ref_base = "N"
-
-    return {
-        "chrom": contig,
-        "pos": pos,
-        "ref": ref_base,
-        "alleles": [ref_base],
-        "gt": "./.",
-        "allele_counts": [0],
-        "counts": {base: 0 for base in BASES},
-        "snv_depth": 0,
-        "total_depth": 0,
-        "non_snv_count": 0,
-        "non_snv_af": 0.0,
-    }
+QC_FIELDS = [
+    "sample_id",
+    "mito_length",
+    "mean_total_depth",
+    "median_total_depth",
+    "mean_snv_depth",
+    "median_snv_depth",
+    "covered_bases",
+    "covered_fraction",
+    "pass_bases",
+    "n_bases",
+    "n_fraction",
+    "low_depth_sites",
+    "low_major_af_sites",
+    "mixed_iupac_sites",
+    "mixed_sites",
+    "deletion_evidence_sites",
+    "any_deletion_evidence_sites",
+    "non_reference_bases",
+    "shifted_source_bases",
+]
 
 
 def main():
     args = parse_args()
 
-    contig, refseq = read_reference(args.reference)
-    mito_length = len(refseq)
+    # Read references.
+    contig, reference = read_reference(args.reference)
 
-    if not 0 <= args.shift_bases < mito_length:
+    shifted_contig, shifted_reference = read_reference(
+        args.shifted_reference
+    )
+
+    length = len(reference)
+
+    # Validate parameters.
+    if not 0 <= args.breakpoint_window <= length:
         raise ValueError(
-            f"--shift-bases must be >= 0 and < mitochondrial length "
-            f"({mito_length}); got {args.shift_bases}"
+            "--breakpoint-window must be between 0 "
+            "and mitochondrial length"
         )
 
-    if args.breakpoint_window < 0:
-        raise ValueError("--breakpoint-window must be >= 0")
+    if args.min_depth < 0 or args.min_minor_depth < 0:
+        raise ValueError(
+            "Depth thresholds must be non-negative"
+        )
 
-    if not 0 <= args.major_af <= 1:
-        raise ValueError("--major-af must be between 0 and 1")
+    for name in ("major_af", "mixed_min_af", "max_del_af"):
+        value = getattr(args, name)
 
-    if not 0 <= args.mixed_min_af <= 1:
-        raise ValueError("--mixed-min-af must be between 0 and 1")
-
-    if not 0 <= args.max_non_snv_af <= 1:
-        raise ValueError("--max-non-snv-af must be between 0 and 1")
-
-    samples = read_samples(args.samples)
-
-    original = read_bcftools_counts(
-        args.original_counts,
-        samples,
-    )
-
-    shifted_raw = read_bcftools_counts(
-        args.shifted_counts,
-        samples,
-    )
-    shifted = remap_shifted_data(
-        shifted_data=shifted_raw,
-        original_contig=contig,
-        mito_length=mito_length,
-        shift_bases=args.shift_bases,
-    )
-
-    call_fields = [
-        "sample_id",
-        "contig",
-        "pos",
-        "ref",
-        "alleles",
-        "gt",
-        "allele_counts",
-        "a_count",
-        "c_count",
-        "g_count",
-        "t_count",
-        "snv_depth",
-        "total_depth",
-        "non_snv_count",
-        "non_snv_af",
-        "major_base",
-        "major_count",
-        "major_af",
-        "second_base",
-        "second_count",
-        "second_af",
-        "call",
-        "filter",
-        "source_pileup",
-        "shifted_pos",
-    ]
-
-    qc_fields = [
-        "sample_id",
-        "mito_length",
-        "mean_total_depth",
-        "median_total_depth",
-        "mean_snv_depth",
-        "median_snv_depth",
-        "covered_bases",
-        "covered_fraction",
-        "pass_bases",
-        "n_bases",
-        "n_fraction",
-        "low_depth_sites",
-        "low_major_af_sites",
-        "mixed_iupac_sites",
-        "no_base_support_sites",
-        "non_snv_evidence_sites",
-        "any_non_snv_evidence_sites",
-        "shifted_source_bases",
-    ]
-
-    with open(args.out_fasta, "w") as fasta_out, \
-         open(args.out_calls, "w", newline="") as calls_out, \
-         open(args.out_qc, "w", newline="") as qc_out:
-
-        calls_writer = csv.DictWriter(calls_out, delimiter="\t", fieldnames=call_fields)
-        qc_writer = csv.DictWriter(qc_out, delimiter="\t", fieldnames=qc_fields)
-
-        calls_writer.writeheader()
-        qc_writer.writeheader()
-
-        for sample_id in samples:
-            consensus = []
-            total_depths = []
-            snv_depths = []
-            filters = Counter()
-            shifted_source_bases = 0
-            any_non_snv_evidence_sites = 0
-
-            for pos in range(1, mito_length + 1):
-                source = "original"
-                shifted_pos = "."
-
-                obs = original.get(sample_id, {}).get(contig, {}).get(pos)
-
-                if is_breakpoint_pos(pos, mito_length, args.breakpoint_window):
-                    shifted_obs = shifted.get(sample_id, {}).get(contig, {}).get(pos)
-                    if shifted_obs is not None:
-                        obs = shifted_obs
-                        source = "shifted"
-                        shifted_pos = shifted_obs.get("shifted_pos", ".")
-                        shifted_source_bases += 1
-
-                if obs is None:
-                    obs = empty_observation(contig, pos, refseq[pos - 1])
-                    source = "missing"
-
-                called = call_major_allele(
-                    counts=obs["counts"],
-                    non_snv_count=obs["non_snv_count"],
-                    min_depth=args.min_depth,
-                    major_af=args.major_af,
-                    mixed_min_af=args.mixed_min_af,
-                    min_minor_depth=args.min_minor_depth,
-                    max_non_snv_af=args.max_non_snv_af,
-                    het_mode=args.het_mode,
-                )
-
-                consensus.append(called["call"])
-                total_depths.append(called["total_depth"])
-                snv_depths.append(called["snv_depth"])
-                filters[called["filter"]] += 1
-
-                if obs["non_snv_count"] > 0:
-                    any_non_snv_evidence_sites += 1
-
-                calls_writer.writerow({
-                    "sample_id": sample_id,
-                    "contig": contig,
-                    "pos": pos,
-                    "ref": obs["ref"],
-                    "alleles": ",".join(obs["alleles"]),
-                    "gt": obs["gt"],
-                    "allele_counts": ",".join(map(str, obs["allele_counts"])),
-                    "a_count": called["a_count"],
-                    "c_count": called["c_count"],
-                    "g_count": called["g_count"],
-                    "t_count": called["t_count"],
-                    "snv_depth": called["snv_depth"],
-                    "total_depth": called["total_depth"],
-                    "non_snv_count": called["non_snv_count"],
-                    "non_snv_af": f"{called['non_snv_af']:.6f}",
-                    "major_base": called["major_base"],
-                    "major_count": called["major_count"],
-                    "major_af": f"{called['major_af']:.6f}",
-                    "second_base": called["second_base"],
-                    "second_count": called["second_count"],
-                    "second_af": f"{called['second_af']:.6f}",
-                    "call": called["call"],
-                    "filter": called["filter"],
-                    "source_pileup": source,
-                    "shifted_pos": shifted_pos,
-                })
-
-            seq = "".join(consensus)
-
-            sorted_total_depths = sorted(total_depths)
-            sorted_snv_depths = sorted(snv_depths)
-
-            mean_total_depth = (
-                sum(total_depths) / len(total_depths)
-                if total_depths else 0.0
-            )
-            mean_snv_depth = (
-                sum(snv_depths) / len(snv_depths)
-                if snv_depths else 0.0
+        if not 0 <= value <= 1:
+            raise ValueError(
+                f"--{name.replace('_', '-')} must be between 0 and 1"
             )
 
-            if not sorted_total_depths:
-                median_total_depth = 0.0
-            elif len(sorted_total_depths) % 2:
-                median_total_depth = sorted_total_depths[len(sorted_total_depths) // 2]
-            else:
-                i = len(sorted_total_depths) // 2
-                median_total_depth = (
-                    sorted_total_depths[i - 1] + sorted_total_depths[i]
-                ) / 2
+    # Validate rotation and obtain zero-based offset.
+    shift = get_rotation(
+        reference,
+        shifted_reference,
+        args.shift_bases,
+    )
 
-            if not sorted_snv_depths:
-                median_snv_depth = 0.0
-            elif len(sorted_snv_depths) % 2:
-                median_snv_depth = sorted_snv_depths[len(sorted_snv_depths) // 2]
-            else:
-                i = len(sorted_snv_depths) // 2
-                median_snv_depth = (
-                    sorted_snv_depths[i - 1] + sorted_snv_depths[i]
-                ) / 2
+    # Retain shifted observations only near the breakpoint.
+    shifted = {}
 
-            covered_bases = sum(d >= args.min_depth for d in total_depths)
-            n_bases = seq.count("N")
+    for pos, counts, deletions in iter_mpileup(
+        args.shifted_pileup,
+        shifted_contig,
+        shifted_reference,
+    ):
+        original_pos = shifted_to_original_pos(
+            pos,
+            shift,
+            length,
+        )
 
-            fasta_out.write(f">{sample_id} {contig}:1-{mito_length}\n")
-            fasta_out.write(wrap_fasta(seq) + "\n")
+        if is_breakpoint_pos(
+            original_pos,
+            length,
+            args.breakpoint_window,
+        ):
+            shifted[original_pos] = (
+                counts,
+                deletions,
+            )
 
-            qc_writer.writerow({
-                "sample_id": sample_id,
-                "mito_length": mito_length,
-                "mean_total_depth": f"{mean_total_depth:.3f}",
-                "median_total_depth": f"{median_total_depth:.3f}",
-                "mean_snv_depth": f"{mean_snv_depth:.3f}",
-                "median_snv_depth": f"{median_snv_depth:.3f}",
-                "covered_bases": covered_bases,
-                "covered_fraction": f"{covered_bases / mito_length:.6f}",
-                "pass_bases": filters["PASS"],
-                "n_bases": n_bases,
-                "n_fraction": f"{n_bases / mito_length:.6f}",
-                "low_depth_sites": filters["LOW_DEPTH"],
-                "low_major_af_sites": filters["LOW_MAJOR_AF"],
-                "mixed_iupac_sites": filters["MIXED_IUPAC"],
-                "no_base_support_sites": filters["NO_BASE_SUPPORT"],
-                "non_snv_evidence_sites": filters["NON_SNV_EVIDENCE"],
-                "any_non_snv_evidence_sites": any_non_snv_evidence_sites,
-                "shifted_source_bases": shifted_source_bases,
-            })
+    # Stream original pileup.
+    original = iter_mpileup(
+        args.original_pileup,
+        contig,
+        reference,
+    )
+
+    current = next(original, None)
+
+    consensus = []
+    total_depths = []
+    snv_depths = []
+
+    filters = Counter()
+
+    mixed_sites = 0
+    deletion_sites = 0
+    shifted_bases = 0
+    non_reference_bases = 0
+
+    # Call each original-reference position.
+    for pos in range(1, length + 1):
+        ref_base = reference[pos - 1]
+
+        counts = dict.fromkeys(BASES, 0)
+        deletions = 0
+
+        source = "missing"
+
+        # Original-reference observation.
+        if current is not None and current[0] == pos:
+            counts = current[1]
+            deletions = current[2]
+
+            source = "original"
+            current = next(original, None)
+
+        # Prefer shifted observations around the breakpoint.
+        if pos in shifted:
+            counts, deletions = shifted.pop(pos)
+            source = "shifted"
+
+        result = call_consensus(
+            counts,
+            deletions,
+            args,
+        )
+
+        call = result["call"]
+
+        consensus.append(call)
+        total_depths.append(result["total_depth"])
+        snv_depths.append(result["snv_depth"])
+
+        filters[result["filter"]] += 1
+
+        if result["mixed"]:
+            mixed_sites += 1
+
+        if deletions > 0:
+            deletion_sites += 1
+
+        if source == "shifted":
+            shifted_bases += 1
+
+        if call in BASES and call != ref_base:
+            non_reference_bases += 1
+
+    # Ensure original pileup was fully consumed.
+    if current is not None:
+        raise ValueError(
+            f"Unexpected original position {current[0]} "
+            f"beyond mitochondrial length {length}"
+        )
+
+    for record in original:
+        raise ValueError(
+            f"Unexpected extra original position {record[0]}"
+        )
+
+    sequence = "".join(consensus)
+
+    if len(sequence) != length:
+        raise ValueError(
+            f"Consensus length mismatch: "
+            f"expected {length}, found {len(sequence)}"
+        )
+
+    # Write FASTA.
+    with open(args.out_fasta, "w") as handle:
+        handle.write(
+            f">{args.sample} {contig}:1-{length}\n"
+        )
+
+        handle.write(
+            wrap_fasta(sequence) + "\n"
+        )
+
+    # Calculate QC.
+    n_bases = sequence.count("N")
+
+    covered_bases = sum(
+        depth >= args.min_depth
+        for depth in snv_depths
+    )
+
+    qc = {
+        "sample_id": args.sample,
+        "mito_length": length,
+        "mean_total_depth": f"{statistics.mean(total_depths):.3f}",
+        "median_total_depth": f"{statistics.median(total_depths):.3f}",
+        "mean_snv_depth": f"{statistics.mean(snv_depths):.3f}",
+        "median_snv_depth": f"{statistics.median(snv_depths):.3f}",
+        "covered_bases": covered_bases,
+        "covered_fraction": f"{covered_bases / length:.6f}",
+        "pass_bases": filters["PASS"],
+        "n_bases": n_bases,
+        "n_fraction": f"{n_bases / length:.6f}",
+        "low_depth_sites": filters["LOW_DEPTH"],
+        "low_major_af_sites": filters["LOW_MAJOR_AF"],
+        "mixed_iupac_sites": filters["MIXED_IUPAC"],
+        "mixed_sites": mixed_sites,
+        "deletion_evidence_sites": filters["DELETION_EVIDENCE"],
+        "any_deletion_evidence_sites": deletion_sites,
+        "non_reference_bases": non_reference_bases,
+        "shifted_source_bases": shifted_bases,
+    }
+
+    # Write QC.
+    with open(args.out_qc, "w", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            delimiter="\t",
+            fieldnames=QC_FIELDS,
+        )
+
+        writer.writeheader()
+        writer.writerow(qc)
 
 
 if __name__ == "__main__":

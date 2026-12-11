@@ -38,15 +38,16 @@ process REALIGN_MITO {
     record(
         reference: shifted ? 'shifted' : 'original',
         sample: sample,
-        cram: file("${sample}.mito.cram"),
-        crai: file("${sample}.mito.cram.crai")
+        cram: file("${sample}.${shifted ? 'shifted' : 'original'}.mito.cram"),
+        crai: file("${sample}.${shifted ? 'shifted' : 'original'}.mito.cram.crai")
     )
 
     script:
+    def reference = shifted ? 'shifted' : 'original'
+
     def mito_fasta = shifted
         ? shifted_mito_genome
         : mito_genome
-
     """
     #!/usr/bin/env bash
     set -euo pipefail
@@ -96,12 +97,13 @@ process REALIGN_MITO {
         | samtools sort \
             -@ ${task.cpus} \
             -O CRAM \
-            -o '${sample}.mito.cram' \
+            --reference '${mito_fasta}' \
+            -o '${sample}.${reference}.mito.cram' \
             -
 
-    samtools index \
-        -@ ${task.cpus} \
-        '${sample}.mito.cram'
+        samtools index \
+            -@ ${task.cpus} \
+            '${sample}.${reference}.mito.cram'
 
     """
 }

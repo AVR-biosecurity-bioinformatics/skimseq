@@ -73,7 +73,6 @@ record MaskSummary {
 
 record MitoConsensus {
     consensus_fasta: Path
-    calls: Path
     qc: Path
 }
 

@@ -8,11 +8,8 @@ nextflow.enable.types = true
 include { NUMT_MASK                                              } from '../modules/numt_mask/numt_mask'
 include { REALIGN_MITO                                           } from '../modules/realign_mito/realign_mito'
 include { REALIGN_MITO as REALIGN_MITO_SHIFTED                   } from '../modules/realign_mito/realign_mito'
-include { PILEUP_MITO                                            } from '../modules/pileup_mito/pileup_mito'
-include { PILEUP_MITO as PILEUP_MITO_SHIFTED                     } from '../modules/pileup_mito/pileup_mito'
-include { CREATE_INTERVAL_CHUNKS as CREATE_MITO_CHUNKS           } from '../modules/create_interval_chunks/create_interval_chunks'
-include { CREATE_INTERVAL_CHUNKS as CREATE_MITO_CHUNKS_SHIFTED   } from '../modules/create_interval_chunks/create_interval_chunks'
 include { CONSENSUS_MITO                                         } from '../modules/consensus_mito/consensus_mito'
+include { MERGE_MITO_CONSENSUS                                   } from '../modules/merge_mito_consensus/merge_mito_consensus'
 
 // Import record types
 include {
@@ -28,38 +25,8 @@ workflow MITO_GENOTYPING {
     sample_cram: Channel<SampleCram>
     genome: Value<PreparedGenome>
     mito: Value<PreparedMito>
-    cohort_size: Value<Integer>
 
     main: 
-
-    /*
-    * Calculate the number of mitochondrial chunks.
-    */
-
-    mito_included_bases = mito
-        .map { prepared ->
-            prepared.included_bases.text.trim().toLong()
-        }
-
-    mito_n_chunks = mito_included_bases
-        .combine(cohort_size)
-        .map { included_bases_value, cohort_size_value ->
-
-            def total_bases =
-                cohort_size_value * included_bases_value
-
-            def bases_per_chunk =
-                params.mito_target_sample_bases
-
-            Math.max(
-                1,
-                (
-                    (total_bases + bases_per_chunk - 1) /
-                    bases_per_chunk
-                ) as int
-            )
-        }
-
 
     /*
     * Identify putative NUMT regions in the nuclear genome.
@@ -93,156 +60,68 @@ workflow MITO_GENOTYPING {
         true
     )
 
-
     /*
-    * Create workload-balanced mitochondrial chunks.
+    NEW CALLING APPROACH
+    * Pair original and shifted mitochondrial CRAMs by sample.
     */
 
-    // Beds need to be extracted from the mito record for compatibility with existing chunk code
-    original_chunks = CREATE_MITO_CHUNKS(
-        mito.map { prepared_mito -> prepared_mito.mito_bed},
-        mito_n_chunks,
-        true // split large intervals (required for mito)
-    )
-
-    shifted_chunks = CREATE_MITO_CHUNKS_SHIFTED(
-        mito.map { prepared_mito -> prepared_mito.shifted_mito_bed },
-        mito_n_chunks,
-        true // split large intervals (required for mito)
-    )
-
-    /*
-    * Expand the original-reference chunk bundle into one record per chunk.
-    */
-
-    original_intervals = original_chunks
-        .flatMap { chunks ->
-            chunks.beds.collect { bed ->
-
-                def index = chunks.tbis.find { candidate ->
-                    candidate.name == "${bed.name}.tbi"
-                }
-
-                if (index == null) {
-                    throw new IllegalStateException(
-                        "Missing tabix index for ${bed.name}"
-                    )
-                }
-
+    paired_mito_crams = original_mito_crams
+        .map { s ->
+            record(
+                sample: s.sample,
+                original_cram: s.cram,
+                original_crai: s.crai
+            )
+        }
+        .join(
+            shifted_mito_crams.map { s ->
                 record(
-                    reference: 'original',
-                    interval_id: bed.name.replaceFirst(/\.bed\.gz$/, ''),
-                    interval_bed: bed,
-                    interval_index: index
+                    sample: s.sample,
+                    shifted_cram: s.cram,
+                    shifted_crai: s.crai
                 )
-            }
+            },
+            by: 'sample'
+        )
+    /*
+    * Generate independent per-sample mitochondrial consensus.
+    */
+
+    mito_consensus = CONSENSUS_MITO(
+        paired_mito_crams,
+        mito.map { prepared ->
+            record(
+                mito_genome: prepared.mito_genome,
+                shifted_mito_genome: prepared.shifted_mito_genome
+            )
         }
-
-
-    /*
-    * Expand the shifted-reference chunk bundle into one record per chunk.
-    */
-
-    shifted_intervals = shifted_chunks
-        .flatMap { chunks ->
-            chunks.beds.collect { bed ->
-
-                def index = chunks.tbis.find { candidate ->
-                    candidate.name == "${bed.name}.tbi"
-                }
-
-                if (index == null) {
-                    throw new IllegalStateException(
-                        "Missing tabix index for ${bed.name}"
-                    )
-                }
-
-                record(
-                    reference: 'shifted',
-                    interval_id: bed.name.replaceFirst(/\.bed\.gz$/, ''),
-                    interval_bed: bed,
-                    interval_index: index
-                )
-            }
-        }
-
-
-    /*
-    * Append the corresponding cohort to each interval record.
-    */
-
-    original_cohort = original_mito_crams.collect()
-    shifted_cohort = shifted_mito_crams.collect()
-
-    original_mito_pileup_inputs = original_intervals
-        .combine(samples: original_cohort)
-
-    shifted_mito_pileup_inputs = shifted_intervals
-        .combine(samples: shifted_cohort)
-
-    /*
-    * Generate pileups.
-    */
-
-    original_pileups = PILEUP_MITO(
-        original_mito_pileup_inputs,
-        mito,
-        false // dont use shifted input
-    )
-
-    shifted_pileups = PILEUP_MITO_SHIFTED(
-        shifted_mito_pileup_inputs,
-        mito,
-        true // use shifted input
     )
 
     /*
-    * Collect pileup outputs for consensus.
+    * Merge individual mitochondrial consensus sequences.
     */
 
-    original_pileups_collected = original_pileups
+    mito_consensus_collected = mito_consensus
         .collect()
-        .map { pileups ->
-            pileups.toSorted { pileup -> pileup.interval_id }
-        }
+        .map { results ->
 
-    shifted_pileups_collected = shifted_pileups
-        .collect()
-        .map { pileups ->
-            pileups.toSorted { pileup -> pileup.interval_id }
-        }
-
-    consensus_input = original_pileups_collected
-        .map { pileups ->
-            def first_pileup = pileups.find { _pileup -> true }
-
-            if (first_pileup == null) {
-                throw new IllegalStateException(
-                    "No original mitochondrial pileups were produced"
-                )
-            }
+            def ordered = results.toSorted { r -> r.sample }
 
             record(
-                samples_tsv: first_pileup.samples_tsv,
-                original_counts: pileups.collect { pileup ->
-                    pileup.counts_tsv
+                consensus_fastas: ordered.collect { r ->
+                    r.consensus_fasta
+                },
+                qc_files: ordered.collect { r ->
+                    r.qc
                 }
             )
         }
-        .combine(
-            shifted_counts: shifted_pileups_collected.map { pileups ->
-                pileups.collect { pileup ->
-                    pileup.counts_tsv
-                }
-            }
-        )
 
-    mito_consensus = CONSENSUS_MITO(
-        consensus_input,
-        mito
+    mito_consensus_merged = MERGE_MITO_CONSENSUS(
+        mito_consensus_collected
     )
 
     emit:
-    mito_consensus: Value<MitoConsensus> = mito_consensus
+    mito_consensus: Value<MitoConsensus> = mito_consensus_merged
     numt_bed: Value<Path> = numt_bed
 }
